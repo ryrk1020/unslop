@@ -202,6 +202,56 @@ try {
       const selected = images[index].currentSrc;
       if (selected) node.setAttribute("src", selected);
     });
+    // <use> can draw an icon from a separate SVG file. Copy that icon, and
+    // whatever it refers to, into the page. Chromium itself only draws files
+    // of the page's own origin, so anything else keeps its address.
+    const svgFiles = new Map();
+    const icons = new Map();
+    const inlineIcon = (value, base) => copyIcon(value, base).catch(() => value);
+    const copyIcon = async (value, base) => {
+      const address = absolute(value, base);
+      if (icons.has(address)) return `#${icons.get(address).id}`;
+      const [file, hash] = address.split("#");
+      if (!svgFiles.has(file)) {
+        const response = await fetch(file, { mode: "same-origin" });
+        svgFiles.set(file, new DOMParser().parseFromString(response.ok ? await response.text() : "", "image/svg+xml"));
+      }
+      const svg = svgFiles.get(file);
+      const source = hash ? svg.getElementById(decodeURIComponent(hash)) : svg.documentElement;
+      if (!(source instanceof SVGElement)) return value;
+      const icon = document.importNode(source, true);
+      const nodes = [icon, ...icon.querySelectorAll("*")];
+      // The file's own <style> stays behind, so put its rules on the elements.
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync([...svg.querySelectorAll("style")].map((node) => node.textContent).join("\n"));
+      for (const { selectorText, style } of [...sheet.cssRules].reverse()) {
+        const matching = nodes.filter((node) => selectorText && node.matches(selectorText));
+        matching.forEach((node) => node.setAttribute("style", style.cssText + (node.getAttribute("style") ?? "")));
+      }
+      // Its ids and classes could clash with those of the page.
+      nodes.forEach((node) => ["id", "class"].forEach((name) => node.removeAttribute(name)));
+      // Listed before its references are followed, as icons can refer to each other.
+      icons.set(address, icon);
+      icon.id = `snapshot-icon-${icons.size}`;
+      for (const node of nodes) {
+        const href = node.href?.baseVal;
+        if (href) node.setAttribute("href", node.tagName === "use" || href.startsWith("#") ? await inlineIcon(href, file) : absolute(href, file));
+        for (const { name, value } of [...node.attributes]) {
+          for (const [whole, , id] of value.matchAll(/url\((['"]?)(#[^'")]+)\1\)/g)) {
+            node.setAttribute(name, node.getAttribute(name).replace(whole, `url(${await inlineIcon(id, file)})`));
+          }
+        }
+      }
+      return `#${icon.id}`;
+    };
+    for (const node of copy.querySelectorAll("use")) {
+      const value = node.href?.baseVal; // no href on a <use> outside of an <svg>
+      if (value && !value.startsWith("#")) node.setAttribute("href", await inlineIcon(value, document.baseURI));
+    }
+    if (icons.size) {
+      copy.querySelector("body").insertAdjacentHTML("beforeend", '<svg style="position:absolute;width:0;height:0"><defs></defs></svg>');
+      copy.querySelector("body > svg:last-child > defs").append(...icons.values());
+    }
     copy.querySelectorAll("script, noscript, link[rel='preload'], link[rel='modulepreload'], style").forEach((node) => node.remove());
     // Keep links to permitted sheets whose styles could not be inlined.
     copy.querySelectorAll(stylesheetLinks).forEach((node) => {
